@@ -57,14 +57,55 @@ interface Fixture {
   upstreamHead: string;
 }
 
-function createForkFixture(options: { breaking?: boolean; gatewayExtraction?: boolean } = {}): Fixture {
+function writeOnecliSkill(root: string, payload: string): void {
+  write(
+    root,
+    '.claude/skills/add-onecli/gateway.json',
+    '{"kind":"onecli","label":"OneCLI","description":"Gateway","default":true}\n',
+  );
+  write(
+    root,
+    '.claude/skills/add-onecli/SKILL.md',
+    [
+      '---',
+      'name: add-onecli',
+      'description: Test gateway extraction.',
+      '---',
+      '',
+      '```nc:copy',
+      'payload/src/gateway-providers/onecli.ts -> src/gateway-providers/onecli.ts',
+      '```',
+      '',
+      '```nc:append to:src/gateway-providers/installed.ts',
+      "import './onecli.js';",
+      '```',
+      '',
+    ].join('\n'),
+  );
+  write(
+    root,
+    '.claude/skills/add-onecli/scripts/detect.ts',
+    "import fs from 'node:fs'; console.log(fs.readFileSync('.env', 'utf8').includes('ONECLI_URL=') ? 'installed' : 'absent');\n",
+  );
+  write(root, '.claude/skills/add-onecli/payload/src/gateway-providers/onecli.ts', payload);
+}
+
+function createForkFixture(
+  options: {
+    agentRunner?: boolean | 'type-error';
+    breaking?: boolean;
+    gatewayExtraction?: boolean;
+    gatewayPayloadOnly?: boolean | 'other';
+    otherSkillOnly?: boolean;
+  } = {},
+): Fixture {
   const seed = temp('nanoclaw-update-seed-');
   exec(seed, 'git', ['init', '-b', 'main']);
   write(seed, 'package.json', '{"name":"nanoclaw-test","version":"2.1.54"}\n');
   // Mirrors the shipped .gitignore: the bare `data` entry is what lets an
   // operator point the root at external storage with a symlink without
-  // `assertClean` refusing the cutover.
-  write(seed, '.gitignore', 'data/\ndata\n.env\nstart-nanoclaw.sh\nnanoclaw.pid\n');
+  // `assertClean` refusing the cutover. `.tmp-*` covers restore leftovers.
+  write(seed, '.gitignore', 'data/\ndata\n.env\nstart-nanoclaw.sh\nnanoclaw.pid\n.tmp-*\n');
   write(seed, 'pnpm-lock.yaml', 'lockfileVersion: 9\n');
   write(seed, 'src/channels/index.ts', "import './cli.js';\n");
   write(seed, 'src/providers/index.ts', '');
@@ -72,6 +113,30 @@ function createForkFixture(options: { breaking?: boolean; gatewayExtraction?: bo
   write(seed, 'versions.json', '{"agent-image":"example@sha256:old"}\n');
   write(seed, 'CHANGELOG.md', '# Changelog\n');
   write(seed, 'src/value.ts', 'export const value = "old";\n');
+  if (options.agentRunner) {
+    write(seed, 'container/Dockerfile', 'ARG BUN_VERSION=1.4.4\n');
+    write(
+      seed,
+      'container/agent-runner/tsconfig.json',
+      '{"compilerOptions":{"strict":true,"noEmit":true,"types":[]},"files":["src/value.ts"]}\n',
+    );
+  }
+  if (options.gatewayPayloadOnly) {
+    writeOnecliSkill(seed, "export const gateway = 'onecli-v1';\n");
+    write(seed, 'src/gateway-providers/installed.ts', "// Installed gateway providers.\nimport './onecli.js';\n");
+    write(seed, 'src/gateway-providers/onecli.ts', "export const gateway = 'onecli-v1';\n");
+    write(
+      seed,
+      '.claude/skills/add-other/gateway.json',
+      '{"kind":"other","label":"Other","description":"Gateway","default":false}\n',
+    );
+    write(
+      seed,
+      '.claude/skills/add-other/SKILL.md',
+      '---\nname: add-other\n---\n\n```nc:copy\npayload/other.ts -> src/gateway-providers/other.ts\n```\n',
+    );
+    write(seed, '.claude/skills/add-other/payload/other.ts', "export const gateway = 'other-v1';\n");
+  }
   commit(seed, 'base');
 
   const official = temp('nanoclaw-update-official-');
@@ -81,7 +146,24 @@ function createForkFixture(options: { breaking?: boolean; gatewayExtraction?: bo
   fs.rmSync(fork, { recursive: true });
   exec(path.dirname(fork), 'git', ['clone', '--bare', official, fork]);
 
-  write(seed, 'src/value.ts', 'export const value = "new";\n');
+  // A payload-only upstream change touches nothing outside the skill directory.
+  if (options.gatewayPayloadOnly === 'other') {
+    write(seed, '.claude/skills/add-other/payload/other.ts', "export const gateway = 'other-v2';\n");
+  } else if (options.gatewayPayloadOnly) {
+    write(
+      seed,
+      '.claude/skills/add-onecli/payload/src/gateway-providers/onecli.ts',
+      "export const gateway = 'onecli-v2';\n",
+    );
+  } else if (options.otherSkillOnly) {
+    write(seed, '.claude/skills/customize/SKILL.md', '---\nname: customize\n---\n');
+  } else {
+    write(seed, 'src/value.ts', 'export const value = "new";\n');
+  }
+  if (options.agentRunner) {
+    const value = options.agentRunner === 'type-error' ? '123' : '"new"';
+    write(seed, 'container/agent-runner/src/value.ts', `export const value: string = ${value};\n`);
+  }
   if (options.breaking) {
     fs.appendFileSync(
       path.join(seed, 'CHANGELOG.md'),
@@ -91,40 +173,7 @@ function createForkFixture(options: { breaking?: boolean; gatewayExtraction?: bo
   }
   if (options.gatewayExtraction) {
     write(seed, 'src/gateway-providers/installed.ts', '// Installed gateway providers.\n');
-    write(
-      seed,
-      '.claude/skills/add-onecli/gateway.json',
-      '{"kind":"onecli","label":"OneCLI","description":"Gateway","default":true}\n',
-    );
-    write(
-      seed,
-      '.claude/skills/add-onecli/SKILL.md',
-      [
-        '---',
-        'name: add-onecli',
-        'description: Test gateway extraction.',
-        '---',
-        '',
-        '```nc:copy',
-        'payload/src/gateway-providers/onecli.ts -> src/gateway-providers/onecli.ts',
-        '```',
-        '',
-        '```nc:append to:src/gateway-providers/installed.ts',
-        "import './onecli.js';",
-        '```',
-        '',
-      ].join('\n'),
-    );
-    write(
-      seed,
-      '.claude/skills/add-onecli/scripts/detect.ts',
-      "import fs from 'node:fs'; console.log(fs.readFileSync('.env', 'utf8').includes('ONECLI_URL=') ? 'installed' : 'absent');\n",
-    );
-    write(
-      seed,
-      '.claude/skills/add-onecli/payload/src/gateway-providers/onecli.ts',
-      "export const gateway = 'onecli';\n",
-    );
+    writeOnecliSkill(seed, "export const gateway = 'onecli';\n");
   }
   const upstreamHead = commit(seed, 'upstream update at same package version');
   exec(seed, 'git', ['remote', 'add', 'publish', official]);
@@ -142,6 +191,7 @@ function createForkFixture(options: { breaking?: boolean; gatewayExtraction?: bo
   write(install, 'data/v2.db', 'old-schema');
   write(install, '.env', 'EXAMPLE=old\n');
   if (options.gatewayExtraction) fs.appendFileSync(path.join(install, '.env'), 'ONECLI_URL=http://127.0.0.1:10254\n');
+  if (options.gatewayPayloadOnly) fs.appendFileSync(path.join(install, '.env'), 'NANOCLAW_GATEWAY_PROVIDER=onecli\n');
   write(install, 'start-nanoclaw.sh', '#!/bin/bash\nnode dist/index.js\n');
   write(install, 'nanoclaw.pid', '1234\n');
   return { install, originalHead, upstreamHead };
@@ -211,6 +261,40 @@ function fakeRuntime(
   return { runtime, events };
 }
 
+// PATH stubs that record the pnpm, systemctl and docker calls a printed
+// recovery chain makes; `docker ps` lists one gateway container.
+function stubCommands(): { env: NodeJS.ProcessEnv; calls: () => string[] } {
+  const bin = temp('nanoclaw-update-stubs-');
+  const log = path.join(bin, 'calls.log');
+  write(
+    bin,
+    'stub',
+    '#!/bin/sh\nprintf \'%s\\n\' "$(basename "$0") $*" >> "$STUB_CALLS"\n' +
+      'if [ "$(basename "$0")" = docker ] && [ "$1" = ps ]; then echo gw1; fi\n',
+  );
+  fs.chmodSync(path.join(bin, 'stub'), 0o755);
+  for (const name of ['pnpm', 'systemctl', 'docker']) fs.symlinkSync('stub', path.join(bin, name));
+  return {
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`, STUB_CALLS: log },
+    calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []),
+  };
+}
+
+function recoveryChain(message: string): string {
+  const chain = message.split('(safe to run again if a step fails):\n')[1] ?? '';
+  return chain.split('\nWhen it succeeds, start NanoClaw: ')[0];
+}
+
+function failSnapshotCopy(file: string): void {
+  const copyFile = fs.copyFileSync;
+  vi.spyOn(fs, 'copyFileSync').mockImplementation((source, destination, mode) => {
+    if (String(source).endsWith(path.join('snapshot', file))) {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    }
+    copyFile(source, destination, mode);
+  });
+}
+
 afterEach(() => {
   if (previousUpdateDir === undefined) delete process.env.NANOCLAW_UPDATE_DIR;
   else process.env.NANOCLAW_UPDATE_DIR = previousUpdateDir;
@@ -229,14 +313,24 @@ describe('update-nanoclaw transaction end to end', () => {
     fs.chmodSync(pnpm, 0o755);
     const previousPath = process.env.PATH;
     process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
-    const { runtime } = fakeRuntime(fixture.install);
+    const { runtime, events } = fakeRuntime(fixture.install);
+    const loadGateway = runtime.loadGateway;
+    runtime.loadGateway = (root) => {
+      events.push('gateway loaded');
+      return loadGateway(root);
+    };
 
     try {
       let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
       state = await validateUpdate(fixture.install, state.id, runtime);
+      const beforeCutover = events.length;
       state = await cutoverUpdate(fixture.install, state.id, runtime);
 
       expect(state.phase).toBe('cutover');
+      // tsx compiles each import with the esbuild it started with, and the install can replace it.
+      const cutover = events.slice(beforeCutover);
+      expect(cutover).toContain('gateway loaded');
+      expect(cutover.indexOf('gateway loaded')).toBeLessThan(cutover.indexOf('pnpm install --frozen-lockfile'));
       expect(fs.readFileSync(path.join(fixture.install, 'src/gateway-providers/installed.ts'), 'utf8')).toContain(
         "import './onecli.js';",
       );
@@ -249,6 +343,105 @@ describe('update-nanoclaw transaction end to end', () => {
     } finally {
       process.env.PATH = previousPath;
     }
+  });
+
+  it('refreshes the installed gateway when only its skill payload changed', async () => {
+    const fixture = createForkFixture({ gatewayPayloadOnly: true });
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    expect(state.changedFiles).toEqual(['.claude/skills/add-onecli/payload/src/gateway-providers/onecli.ts']);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    expect(state.skillRefresh?.selected).toEqual(['onecli']);
+    state = await cutoverUpdate(fixture.install, state.id, runtime);
+
+    expect(fs.readFileSync(path.join(fixture.install, 'src/gateway-providers/onecli.ts'), 'utf8')).toContain(
+      "gateway = 'onecli-v2'",
+    );
+    const installed = fs.readFileSync(path.join(fixture.install, 'src/gateway-providers/installed.ts'), 'utf8');
+    expect(installed.match(/onecli\.js/g)).toHaveLength(1);
+    state = await finishUpdate(fixture.install, state.id, runtime);
+    expect(state.phase).toBe('complete');
+  });
+
+  it('names the gateway and its flattened error when the gateway refresh fails (#4429)', async () => {
+    const fixture = createForkFixture({ gatewayPayloadOnly: true });
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    fs.appendFileSync(
+      path.join(fixture.install, '.claude/skills/add-onecli/SKILL.md'),
+      "\n```nc:run effect:refresh\nprintf 'local\\nhook\\n' >&2; exit 3\n```\n",
+    );
+    commit(fixture.install, 'local gateway refresh hook');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    const state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    const failure = await validateUpdate(fixture.install, state.id, runtime).then(
+      () => 'resolved',
+      (err: Error) => err.message,
+    );
+
+    const lines = failure.split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe('Gateway skill did not fully apply:');
+    expect(lines[1]).toMatch(/^- onecli: .*local hook/);
+  });
+
+  it('skips a payload-only gateway refresh when the install has no gateway selected', async () => {
+    const fixture = createForkFixture({ gatewayPayloadOnly: true });
+    write(fixture.install, '.env', 'EXAMPLE=old\n');
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    expect(state.phase).toBe('validated');
+    expect(state.gatewaySelection).toBeUndefined();
+    expect(state.skillRefresh?.selected).toEqual([]);
+    expect(state.validation?.[0]).toMatch(/^gateway payload refresh skipped: /);
+  });
+
+  it("leaves the selected gateway alone when only another gateway's payload changed", async () => {
+    const fixture = createForkFixture({ gatewayPayloadOnly: 'other' });
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    expect(state.phase).toBe('validated');
+    expect(state.gatewaySelection).toBeUndefined();
+    expect(state.skillRefresh?.selected).toEqual([]);
+  });
+
+  it('reports a payload-only skip when the selected gateway is not in the catalog', async () => {
+    const fixture = createForkFixture({ gatewayPayloadOnly: true });
+    write(fixture.install, '.env', 'NANOCLAW_GATEWAY_PROVIDER=custom-gateway\n');
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    expect(state.phase).toBe('validated');
+    expect(state.gatewaySelection).toBeUndefined();
+    expect(state.validation?.[0]).toBe('gateway payload refresh skipped: Unknown gateway provider: custom-gateway');
+  });
+
+  it('leaves gateway handling alone when only a non-gateway skill changed', async () => {
+    const fixture = createForkFixture({ otherSkillOnly: true });
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+    runtime.loadGateway = () => Promise.reject(new Error('gateway modules must not load'));
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    expect(state.phase).toBe('validated');
+    expect(state.gatewaySelection).toBeUndefined();
   });
 
   it('stages through official upstream, gates a migration, completes, and can restore code plus mutable state', async () => {
@@ -369,6 +562,308 @@ describe('update-nanoclaw transaction end to end', () => {
     expect(fs.readlinkSync(dataLink)).toBe(relativeTarget);
   });
 
+  it('a failed cutover restores all of data/ even when it holds folders this user cannot delete (#4003)', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    // Rootful Docker creates nested mount points (extra/<name>) as root. A
+    // read-only `extra` stands in for that: the host user cannot delete `mount`.
+    const sessions = path.join(fixture.install, 'data/v2-sessions');
+    const extra = path.join(sessions, 'ag-1/sess-1/extra');
+    fs.mkdirSync(path.join(extra, 'mount'), { recursive: true });
+    for (const group of ['ag-1', 'ag-2', 'ag-3']) write(sessions, `${group}/sess-1/inbound.db`, `${group} messages`);
+    const { runtime, events } = fakeRuntime(fixture.install);
+    const logs: string[] = [];
+    runtime.serviceEnv.log = (message) => logs.push(message);
+    // The target build fails after the snapshot, as #4004's did; by then the
+    // live tree holds the undeletable folder and data the rollback must undo.
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build') {
+        if (fs.readFileSync(path.join(fixture.install, 'src/value.ts'), 'utf8').includes('new')) {
+          fs.writeFileSync(path.join(fixture.install, 'data/v2.db'), 'forward-migrated-schema');
+          fs.chmodSync(extra, 0o555);
+          throw new Error('target build failed');
+        }
+      }
+      return baseRun(command, args, cwd);
+    };
+    const leftovers = () => fs.readdirSync(fixture.install).filter((name) => name.startsWith('.tmp-'));
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    try {
+      await expect(cutoverUpdate(fixture.install, state.id, runtime)).rejects.toThrow('target build failed');
+
+      expect(loadState(fixture.install, state.id).phase).toBe('rolled-back');
+      expect(events.at(-1)).toBe('service start');
+      expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('old-schema');
+      for (const group of ['ag-1', 'ag-2', 'ag-3']) {
+        expect(fs.readFileSync(path.join(sessions, `${group}/sess-1/inbound.db`), 'utf8')).toBe(`${group} messages`);
+      }
+      expect(fs.statSync(path.join(extra, 'mount')).isDirectory()).toBe(true);
+      // Only the folder that could not be deleted is left, in a git-ignored
+      // sibling the log names, so the next update still sees a clean tree.
+      expect(leftovers()).toHaveLength(1);
+      const leftover = path.join(fixture.install, leftovers()[0]);
+      expect(fs.readdirSync(leftover)).toEqual(['v2-sessions']);
+      expect(fs.readdirSync(path.join(leftover, 'v2-sessions'))).toEqual(['ag-1']);
+      expect(fs.readdirSync(path.join(leftover, 'v2-sessions/ag-1/sess-1'))).toEqual(['extra']);
+      expect(logs.join('\n')).toContain(`sudo rm -rf ${fs.realpathSync(leftover)}`);
+      expect(exec(fixture.install, 'git', ['status', '--porcelain'])).toBe('');
+    } finally {
+      for (const name of leftovers()) {
+        const locked = path.join(fixture.install, name, 'v2-sessions/ag-1/sess-1/extra');
+        if (fs.existsSync(locked)) fs.chmodSync(locked, 0o755);
+      }
+      if (fs.existsSync(extra)) fs.chmodSync(extra, 0o755);
+    }
+  });
+
+  it('a rollback that cannot copy the snapshot back touches no live file and says how to finish by hand', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime, events } = fakeRuntime(fixture.install);
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build') {
+        if (fs.readFileSync(path.join(fixture.install, 'src/value.ts'), 'utf8').includes('new')) {
+          fs.writeFileSync(path.join(fixture.install, 'data/v2.db'), 'forward-migrated-schema');
+          // The disk fills up while the rollback copies the snapshot back.
+          failSnapshotCopy(path.join('data', 'v2.db'));
+          throw new Error('target build failed');
+        }
+      }
+      return baseRun(command, args, cwd);
+    };
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    let failure: Error | undefined;
+    try {
+      await cutoverUpdate(fixture.install, state.id, runtime);
+    } catch (err) {
+      failure = err as Error;
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    const snapshot = path.join(state.transactionRoot, 'snapshot');
+    const message = failure?.message ?? '';
+    expect(message).toContain('target build failed\nThe automatic rollback failed too: ');
+    expect(message).toContain('Could not restore the mutable-state snapshot: ENOSPC');
+    expect(message).toContain('Nothing was deleted');
+    expect(message).toContain('NanoClaw is stopped');
+    expect(message).toContain(`  cd ${state.projectRoot} &&\n  snapshot=${snapshot} &&\n`);
+    expect(message).toMatch(
+      /\n {2}move_aside data \.tmp-before-rollback-\w+-data && mkdir -p data && cp -af "\$snapshot"\/data\/\. data\/ &&\n/,
+    );
+    expect(loadState(fixture.install, state.id).lastError).toBe(message);
+    // No live file was deleted or replaced, no copy was left behind, and the
+    // service stays stopped rather than starting on a half-restored tree.
+    expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('forward-migrated-schema');
+    expect(fs.readdirSync(fixture.install).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+    expect(events.at(-1)).not.toBe('service start');
+    expect(fs.readFileSync(path.join(snapshot, 'data/v2.db'), 'utf8')).toBe('old-schema');
+
+    // The printed chain is fail-fast: a copy that fails starts nothing.
+    const stubs = stubCommands();
+    fs.chmodSync(path.join(snapshot, 'data/v2.db'), 0o000);
+    try {
+      expect(spawnSync('sh', ['-c', recoveryChain(message)], { env: stubs.env }).status).not.toBe(0);
+    } finally {
+      fs.chmodSync(path.join(snapshot, 'data/v2.db'), 0o644);
+    }
+    expect(stubs.calls()).toEqual([]);
+    // Run again once the cause is gone, it finishes exactly what the rollback would have.
+    expect(spawnSync('sh', ['-c', recoveryChain(message)], { env: stubs.env }).status).toBe(0);
+    expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('old-schema');
+    expect(fs.readFileSync(path.join(fixture.install, '.env'), 'utf8')).toBe('EXAMPLE=old\n');
+    expect(stubs.calls()).toEqual([
+      `docker ps -aq --filter label=nanoclaw-install=${getInstallSlug(state.projectRoot)} --filter label=nanoclaw-role=gateway`,
+      'docker restart -t 10 gw1',
+      'pnpm install --frozen-lockfile',
+      'pnpm run build',
+    ]);
+    // The start is its own last step, never part of the re-runnable chain.
+    expect(message).toMatch(/\nWhen it succeeds, start NanoClaw: .*systemctl --user start nanoclaw-test$/);
+  });
+
+  it('the printed recovery for a symlinked data/ restores into the same directory', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const externalData = path.join(temp('nanoclaw-external-data-'), 'data');
+    const dataLink = path.join(fixture.install, 'data');
+    fs.renameSync(dataLink, externalData);
+    fs.symlinkSync(externalData, dataLink);
+    const { runtime } = fakeRuntime(fixture.install);
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    state = await cutoverUpdate(fixture.install, state.id, runtime);
+    state = await finishUpdate(fixture.install, state.id, runtime);
+    fs.writeFileSync(path.join(externalData, 'v2.db'), 'post-update-data');
+
+    failSnapshotCopy(path.join('data', 'v2.db'));
+    let message = '';
+    try {
+      await rollbackUpdate(fixture.install, state.id, runtime).catch((err: Error) => {
+        message = err.message;
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(message).toContain('Nothing was deleted');
+    expect(fs.readFileSync(path.join(externalData, 'v2.db'), 'utf8')).toBe('post-update-data');
+
+    // A copy that fails part way stops the chain; the same chain then re-runs.
+    const inode = fs.statSync(externalData).ino;
+    const snapshotDb = path.join(state.transactionRoot, 'snapshot', 'data', 'v2.db');
+    fs.chmodSync(snapshotDb, 0o000);
+    try {
+      expect(spawnSync('sh', ['-c', recoveryChain(message)], { env: stubCommands().env }).status).not.toBe(0);
+    } finally {
+      fs.chmodSync(snapshotDb, 0o644);
+    }
+    expect(spawnSync('sh', ['-c', recoveryChain(message)], { env: stubCommands().env }).status).toBe(0);
+    expect(fs.readFileSync(path.join(externalData, 'v2.db'), 'utf8')).toBe('old-schema');
+    // The live children went into one held-aside folder; the directory itself stayed.
+    // One fresh folder per run: the first holds what was live, the second the failed run's copy.
+    const held = fs.readdirSync(externalData).filter((name) => name !== 'v2.db');
+    expect(held).toHaveLength(2);
+    expect(held.every((name) => /^\.tmp-before-rollback-\w+-\w{6}$/.test(name))).toBe(true);
+    const before = held.map((name) => path.join(externalData, name, 'v2.db')).filter((file) => fs.existsSync(file));
+    expect(before.map((file) => fs.readFileSync(file, 'utf8'))).toEqual(['post-update-data']);
+    expect(fs.statSync(externalData).ino).toBe(inode);
+    expect(fs.readlinkSync(dataLink)).toBe(externalData);
+  });
+
+  it('a target the rollback cannot read still gets restore steps ahead of the start command', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const externalData = path.join(temp('nanoclaw-external-data-'), 'data');
+    fs.renameSync(path.join(fixture.install, 'data'), externalData);
+    fs.symlinkSync(externalData, path.join(fixture.install, 'data'));
+    const { runtime } = fakeRuntime(fixture.install);
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    state = await cutoverUpdate(fixture.install, state.id, runtime);
+    state = await finishUpdate(fixture.install, state.id, runtime);
+
+    fs.chmodSync(externalData, 0o000);
+    let message = '';
+    try {
+      await rollbackUpdate(fixture.install, state.id, runtime).catch((err: Error) => {
+        message = err.message;
+      });
+    } finally {
+      fs.chmodSync(externalData, 0o755);
+    }
+    expect(message).toMatch(/Could not restore the mutable-state snapshot: EACCES/);
+    const chain = recoveryChain(message);
+    expect(chain.indexOf('cp -af "$snapshot"/data/.')).toBeGreaterThan(0);
+    expect(message.indexOf('cp -af "$snapshot"/data/.')).toBeLessThan(message.indexOf('When it succeeds, start'));
+  });
+
+  it('the printed image step follows the .env being restored, not the unreadable live one', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const env = path.join(fixture.install, '.env');
+    fs.writeFileSync(env, 'EXAMPLE=old\nNANOCLAW_HARDENED_IMAGE=true\n');
+    const { runtime } = fakeRuntime(fixture.install);
+    const baseRun = runtime.runner.run.bind(runtime.runner);
+    runtime.runner.run = (command, args, cwd = fixture.install) => {
+      if (command === 'pnpm' && args[1] === 'build') {
+        if (fs.readFileSync(path.join(fixture.install, 'src/value.ts'), 'utf8').includes('new')) {
+          fs.writeFileSync(env, 'EXAMPLE=new\n');
+          fs.chmodSync(env, 0o000);
+          failSnapshotCopy(path.join('data', 'v2.db'));
+          throw new Error('target build failed');
+        }
+      }
+      return baseRun(command, args, cwd);
+    };
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    // A change under container/ makes cutover and rollback rebuild the image.
+    write(state.stageRoot, 'container/Dockerfile', 'FROM scratch\n');
+    commit(state.stageRoot, 'container change');
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    let message = '';
+    try {
+      await cutoverUpdate(fixture.install, state.id, runtime).catch((err: Error) => {
+        message = err.message;
+      });
+    } finally {
+      vi.restoreAllMocks();
+      fs.chmodSync(env, 0o644);
+    }
+    expect(message).toContain('Nothing was deleted');
+    expect(recoveryChain(message)).toMatch(/ &&\n {2}bash container\/build\.sh pull$/);
+    expect(fs.readFileSync(env, 'utf8')).toBe('EXAMPLE=new\n');
+  });
+
+  it('restores overlapping roots once: .env symlinked into the data/ target', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const externalData = path.join(temp('nanoclaw-external-data-'), 'data');
+    fs.renameSync(path.join(fixture.install, 'data'), externalData);
+    fs.symlinkSync(externalData, path.join(fixture.install, 'data'));
+    fs.renameSync(path.join(fixture.install, '.env'), path.join(externalData, 'config.env'));
+    fs.symlinkSync(path.join(externalData, 'config.env'), path.join(fixture.install, '.env'));
+    const { runtime } = fakeRuntime(fixture.install);
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    state = await cutoverUpdate(fixture.install, state.id, runtime);
+    state = await finishUpdate(fixture.install, state.id, runtime);
+    fs.writeFileSync(path.join(externalData, 'config.env'), 'EXAMPLE=post-update\n');
+    fs.writeFileSync(path.join(externalData, 'v2.db'), 'post-update-data');
+
+    state = await rollbackUpdate(fixture.install, state.id, runtime);
+
+    expect(state.phase).toBe('rolled-back');
+    expect(fs.readFileSync(path.join(externalData, 'config.env'), 'utf8')).toBe('EXAMPLE=old\n');
+    expect(fs.readFileSync(path.join(externalData, 'v2.db'), 'utf8')).toBe('old-schema');
+    expect(fs.readdirSync(externalData).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+  });
+
+  it('a restore that fails part way through the swap puts every live path back', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const { runtime } = fakeRuntime(fixture.install);
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+    state = await cutoverUpdate(fixture.install, state.id, runtime);
+    state = await finishUpdate(fixture.install, state.id, runtime);
+    fs.writeFileSync(path.join(fixture.install, 'data/v2.db'), 'post-update-data');
+    fs.writeFileSync(path.join(fixture.install, '.env'), 'EXAMPLE=post-update\n');
+
+    // .env swaps first; then data/ is moved aside but its copy cannot move in.
+    const rename = fs.renameSync;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(from).includes('.tmp-restore-') && String(to) === path.join(state.projectRoot, 'data')) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      }
+      rename(from, to);
+    });
+    try {
+      await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow(
+        /EBUSY[\s\S]*Nothing was deleted[\s\S]*NanoClaw is stopped/,
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(fs.readFileSync(path.join(fixture.install, '.env'), 'utf8')).toBe('EXAMPLE=post-update\n');
+    expect(fs.readFileSync(path.join(fixture.install, 'data/v2.db'), 'utf8')).toBe('post-update-data');
+    expect(fs.readdirSync(fixture.install).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+    expect(loadState(fixture.install, state.id).phase).toBe('complete');
+  });
+
   it('fails closed before stopping the service when the snapshot is gone', async () => {
     const fixture = createForkFixture();
     previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
@@ -407,7 +902,7 @@ describe('update-nanoclaw transaction end to end', () => {
     state = await validateUpdate(fixture.install, state.id, runtime);
     state = await cutoverUpdate(fixture.install, state.id, runtime);
     fs.writeFileSync(path.join(fixture.install, '.env'), 'EXAMPLE=post-update\n');
-    fs.rmSync(dataLink);
+    fs.unlinkSync(dataLink);
     fs.symlinkSync(path.relative(fixture.install, replacementData), dataLink);
 
     await expect(rollbackUpdate(fixture.install, state.id, runtime)).rejects.toThrow(
@@ -435,6 +930,57 @@ describe('update-nanoclaw transaction end to end', () => {
     const reloaded = loadState(fixture.install, state.id);
     expect(reloaded.phase).toBe('prepared');
     expect(reloaded.snapshot).toBeUndefined();
+  });
+
+  it('names each skill that failed to refresh and its error, keeping both ends of a long one (#4429)', async () => {
+    const fixture = createForkFixture();
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    const long = 'x'.repeat(600);
+    write(
+      fixture.install,
+      'src/channels/index.ts',
+      `import './cli.js';\nimport './baz.js';\nimport './foo.js';\nimport './qux.js';\nimport './${long}.js';\n`,
+    );
+    write(
+      fixture.install,
+      '.claude/skills/add-baz/SKILL.md',
+      "---\nname: add-baz\n---\n\n```nc:run effect:refresh\nprintf 'first\\n- bar: not a skill\\n' >&2; exit 3\n```\n",
+    );
+    write(fixture.install, '.claude/skills/add-foo/SKILL.md', '---\nname: add-foo\n---\n');
+    // A command longer than the excerpt, with a short reason on stderr.
+    write(
+      fixture.install,
+      '.claude/skills/add-qux/SKILL.md',
+      `---\nname: add-qux\n---\n\n\`\`\`nc:run effect:refresh\n: ${'y'.repeat(600)}; printf 'fatal: missing %s\\n' compiler >&2; exit 1\n\`\`\`\n`,
+    );
+    commit(fixture.install, 'local channels the refresh cannot handle');
+    const { runtime } = fakeRuntime(fixture.install);
+
+    const state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    const failure = await validateUpdate(fixture.install, state.id, runtime).then(
+      () => 'resolved',
+      (err: Error) => err.message,
+    );
+
+    const lines = failure.split('\n');
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toBe('Installed skills failed to refresh:');
+    // Multi-line command output stays on its skill's line.
+    expect(lines[1]).toMatch(/^- baz: .*first - bar: not a skill/);
+    expect(lines[2]).toBe('- foo: Skill has no structured apply directives and cannot be refreshed headlessly');
+    // The start names the command; the end keeps its stderr reason.
+    expect(lines[3]).toMatch(/^- qux: .*Command failed: : y+…y+; printf .*fatal: missing compiler/);
+    expect(lines[3]).toHaveLength('- qux: '.length + 501);
+    const missing = `Missing .claude/skills/add-${long}/SKILL.md`;
+    expect(lines[4]).toBe(`- ${long}: ${missing.slice(0, 200)}…${missing.slice(-300)}`);
+    const reloaded = loadState(fixture.install, state.id);
+    expect(reloaded.lastError).toBe(failure);
+    expect(reloaded.phase).toBe('prepared');
+    // The full text stays in the report.
+    expect(reloaded.skillRefresh?.skills.find((skill) => skill.name === long)?.errors).toEqual([
+      `Missing .claude/skills/add-${long}/SKILL.md`,
+    ]);
   });
 
   it('prunes only older terminal transactions and keeps the selected rollback point', async () => {
@@ -541,6 +1087,9 @@ describe('update-nanoclaw transaction end to end', () => {
           running = false;
           events.push('service stop');
           return '';
+        }
+        if (command === 'launchctl' && args[0] === 'print' && !running) {
+          throw Object.assign(new Error('Could not find service'), { status: 113 });
         }
         return '';
       },
@@ -874,5 +1423,126 @@ describe('update-nanoclaw transaction end to end', () => {
       const planted = path.join(fixture.install, 'data/aaa-unreadable');
       if (fs.existsSync(planted)) fs.chmodSync(planted, 0o644);
     }
+  });
+});
+
+describe('agent-runner typecheck during validate', () => {
+  interface Call {
+    command: string;
+    args: string[];
+    cwd?: string;
+    timeoutMs?: number;
+  }
+
+  // Which Bun can run on this host. The typecheck is the real tsc; every
+  // other command goes to the fake runtime.
+  function bunRuntime(install: string, bun: { host: boolean; pnpm: boolean }) {
+    const { runtime } = fakeRuntime(install);
+    const calls: Call[] = [];
+    const tsc = { output: '' };
+    const { run, tryRun } = runtime.runner;
+    runtime.runner.tryRun = (command, args, cwd, options) => {
+      if (command === 'bun' && args[0] === '--version') {
+        calls.push({ command, args, cwd });
+        return bun.host ? { ok: true, stdout: '1.4.4' } : { ok: false, stdout: 'ENOENT' };
+      }
+      if (command === 'pnpm' && args.includes('dlx')) {
+        calls.push({ command, args, cwd, timeoutMs: options?.timeoutMs });
+        return bun.pnpm
+          ? { ok: true, stdout: '1.4.4' }
+          : { ok: false, stdout: 'ERR_PNPM_META_FETCH_FAIL\n GET https://registry.npmjs.org/bun: request failed' };
+      }
+      return tryRun(command, args, cwd, options);
+    };
+    runtime.runner.run = (command, args, cwd, options) => {
+      if (command !== 'git') calls.push({ command, args, cwd });
+      if (command === 'pnpm' && args[0] === 'exec' && args[1] === 'tsc') {
+        try {
+          return exec(cwd ?? install, path.resolve(import.meta.dirname, '../../node_modules/.bin/tsc'), args.slice(2));
+        } catch (err) {
+          tsc.output = String((err as { stdout?: Buffer | string }).stdout ?? '');
+          throw err;
+        }
+      }
+      return run(command, args, cwd, options);
+    };
+    return { runtime, calls, tsc };
+  }
+
+  function agentRunnerFixture(agentRunner: true | 'type-error' = true): Fixture {
+    previousUpdateDir = process.env.NANOCLAW_UPDATE_DIR;
+    process.env.NANOCLAW_UPDATE_DIR = temp('nanoclaw-update-state-');
+    return createForkFixture({ agentRunner });
+  }
+
+  const runnerCalls = (calls: Call[]) =>
+    calls.filter((call) => call.args.includes('install') && call.cwd?.endsWith('container/agent-runner'));
+  const tscCalls = (calls: Call[]) => calls.filter((call) => call.args.includes('tsc'));
+
+  it('typechecks with host Bun when the host has it', async () => {
+    const fixture = agentRunnerFixture();
+    const { runtime, calls } = bunRuntime(fixture.install, { host: true, pnpm: true });
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+
+    expect(state.phase).toBe('validated');
+    expect(state.validation).toContain('container dependencies and typecheck (host Bun)');
+    expect(runnerCalls(calls).map((call) => [call.command, ...call.args].join(' '))).toEqual([
+      'bun install --frozen-lockfile',
+    ]);
+    expect(tscCalls(calls)).toHaveLength(1);
+    expect(calls.some((call) => call.args.includes('dlx'))).toBe(false);
+  });
+
+  it('typechecks with the pinned Bun through pnpm when the host has no Bun', async () => {
+    const fixture = agentRunnerFixture();
+    const { runtime, calls } = bunRuntime(fixture.install, { host: false, pnpm: true });
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+
+    expect(state.phase).toBe('validated');
+    expect(state.validation).toContain('container dependencies and typecheck (bun@1.4.4 via pnpm)');
+    const probe = calls.find((call) => call.args.at(-1) === '--version' && call.command === 'pnpm');
+    expect(probe?.args).toEqual(['--package=bun@1.4.4', 'dlx', 'bun', '--version']);
+    expect(probe?.timeoutMs).toBeGreaterThan(0);
+    expect(runnerCalls(calls).map((call) => [call.command, ...call.args].join(' '))).toEqual([
+      'pnpm --package=bun@1.4.4 dlx bun install --frozen-lockfile',
+    ]);
+    expect(tscCalls(calls)).toHaveLength(1);
+  });
+
+  it('does not block the update when no Bun can run, and says the source went unchecked', async () => {
+    const fixture = agentRunnerFixture();
+    const { runtime, calls } = bunRuntime(fixture.install, { host: false, pnpm: false });
+
+    let state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    state = await validateUpdate(fixture.install, state.id, runtime);
+
+    expect(state.phase).toBe('validated');
+    const line = state.validation?.find((check) => check.startsWith('agent-runner source NOT typechecked'));
+    expect(line).toContain('no Bun on the host, and pnpm could not run bun@1.4.4: ERR_PNPM_META_FETCH_FAIL GET');
+    expect(state.validation?.join('\n')).not.toMatch(/deferred|image build/);
+    expect(runnerCalls(calls)).toEqual([]);
+    expect(tscCalls(calls)).toEqual([]);
+  });
+
+  it.each([
+    ['host Bun', { host: true, pnpm: false }],
+    ['pnpm Bun', { host: false, pnpm: true }],
+  ])('fails validate on a real type error with %s', async (_name, bun) => {
+    const fixture = agentRunnerFixture('type-error');
+    const { runtime, tsc } = bunRuntime(fixture.install, bun);
+
+    const state = prepareUpdate({ projectRoot: fixture.install, upstreamRef: 'upstream/main' }, runtime);
+    await expect(validateUpdate(fixture.install, state.id, runtime)).rejects.toThrow(
+      /tsc -p container\/agent-runner\/tsconfig\.json --noEmit/,
+    );
+
+    expect(tsc.output).toContain("src/value.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.");
+    const after = loadState(fixture.install, state.id);
+    expect(after.phase).toBe('prepared');
+    expect(after.lastError).toContain('tsc -p container/agent-runner/tsconfig.json');
   });
 });

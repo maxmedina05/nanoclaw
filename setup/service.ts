@@ -1,6 +1,5 @@
 /**
  * Step: service — Generate and load service manager config.
- * Replaces 08-setup-service.sh
  *
  * Fixes: Root→system systemd, WSL nohup fallback, no `|| true` swallowing errors.
  */
@@ -12,8 +11,10 @@ import path from 'path';
 
 import { readEnvFile } from '../src/env.js';
 import { log } from '../src/log.js';
-import { getLaunchdLabel, getSystemdUnit } from '../src/install-slug.js';
+import { getInstallSlug, getLaunchdLabel, getSystemdUnit } from '../src/install-slug.js';
 import { writeUpgradeState } from '../src/upgrade-state.js';
+import { sudoNonInteractive } from './lib/sudo-noninteractive.js';
+import { ensureUserLinger } from './lib/systemd-linger.js';
 import { cleanupUnhealthyPeers } from './peer-cleanup.js';
 import { commandExists, getPlatform, getNodePath, getServiceManager, isRoot } from './platform.js';
 import { emitStatus } from './status.js';
@@ -72,8 +73,15 @@ export async function run(_args: string[]): Promise<void> {
       labels: peerReport.removed.map((p) => p.label),
     });
   }
+  if (peerReport.retired.length > 0) {
+    log.warn('Retired other NanoClaw services for this checkout (install id changed)', {
+      count: peerReport.retired.length,
+      labels: peerReport.retired.map((p) => p.label),
+    });
+  }
 
   proxyStatusFields = proxyStatus(projectRoot, nodePath);
+  tightenCredentialFiles(projectRoot, homeDir);
 
   if (platform === 'macos') {
     setupLaunchd(projectRoot, nodePath, homeDir);
@@ -114,15 +122,14 @@ export function hostProxyEnv(projectRoot: string, env: NodeJS.ProcessEnv = proce
   // Node's built-in proxy support only speaks to http(s) proxies.
   const proxy = (key: string): string | undefined => {
     const url = pick(key);
-    return url && /^https?:\/\//i.test(url) ? url : undefined;
+    return url && /^https?:\/\/\S+$/i.test(url) ? url : undefined;
   };
   const httpsProxy = proxy('HTTPS_PROXY') ?? proxy('ALL_PROXY') ?? proxy('HTTP_PROXY');
   const httpProxy = proxy('HTTP_PROXY') ?? proxy('ALL_PROXY') ?? proxy('HTTPS_PROXY');
   if (!httpsProxy || !httpProxy) return {};
 
   const bypass = [DEFAULT_NO_PROXY, env.NO_PROXY, env.no_proxy, fromFile.NO_PROXY]
-    .flatMap((list) => (list ?? '').split(','))
-    .map((entry) => entry.trim())
+    .flatMap((list) => (list ?? '').split(/[\s,]+/))
     .filter(Boolean);
 
   return {
@@ -183,6 +190,67 @@ function hostProxyEnvEntries(projectRoot: string): [string, string][] {
   );
 }
 
+export function serviceProxyEnvPath(projectRoot: string): string {
+  return path.join(projectRoot, 'data', 'service-proxy.env');
+}
+
+/** Writes via a fresh 0600 file and a rename, so an existing wider-mode file never holds the new content. */
+export function writeOwnerOnly(file: string, content: string): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.rmSync(tmp, { force: true });
+  fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * Writes the proxy environment to an owner-only file, since proxy URLs can
+ * carry credentials. The double-quoted format reads the same through
+ * systemd's EnvironmentFile= and bash's `source`. Removes the file and
+ * returns undefined when no proxy is configured.
+ */
+export function writeServiceProxyEnv(projectRoot: string): string | undefined {
+  const file = serviceProxyEnvPath(projectRoot);
+  const entries = hostProxyEnvEntries(projectRoot);
+  if (entries.length === 0) {
+    fs.rmSync(file, { force: true });
+    return undefined;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = entries.map(([key, value]) => `${key}="${value.replace(/[\\"`$]/g, '\\$&')}"\n`);
+  writeOwnerOnly(file, lines.join(''));
+  return file;
+}
+
+/**
+ * Earlier setups wrote proxy URLs inline. The active service file is rewritten
+ * below, but one left by another service type would keep its credentials.
+ */
+export function tightenCredentialFiles(projectRoot: string, homeDir: string): void {
+  const unit = `${getSystemdUnit(projectRoot)}.service`;
+  const candidates = [
+    path.join(homeDir, 'Library', 'LaunchAgents', `${getLaunchdLabel(projectRoot)}.plist`),
+    path.join(homeDir, '.config', 'systemd', 'user', unit),
+    `/etc/systemd/system/${unit}`,
+    path.join(projectRoot, 'start-nanoclaw.sh'),
+  ];
+  for (const file of candidates) {
+    let target = 0o600;
+    try {
+      const mode = fs.statSync(file).mode & 0o777;
+      target = mode & 0o700;
+      const text = mode & 0o077 ? fs.readFileSync(file, 'utf8') : '';
+      if (!/_proxy/i.test(text) || !text.includes('@')) continue;
+      fs.chmodSync(file, target);
+      log.info('Restricted a service file that holds proxy credentials', { file });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      // Usually a root-owned file left by an earlier root install; only the user can fix it.
+      const fix = `sudo chmod ${target.toString(8)} ${shellQuote(file)}`;
+      log.warn(`Could not restrict ${file}, which may hold a proxy password. To fix, run: ${fix}`, { file, fix, err });
+    }
+  }
+}
+
 function xmlEscape(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -220,18 +288,43 @@ function installCliSymlink(projectRoot: string, homeDir: string): void {
   }
 }
 
-function setupLaunchd(projectRoot: string, nodePath: string, homeDir: string): void {
+// Put node's own dir first so bare `node`/`pnpm` in child processes match the
+// service's node (keg-only Homebrew node@22, nvm). A dir already listed keeps its
+// place, so /usr/bin/node does not push /usr/bin ahead of /usr/local/bin.
+function servicePath(nodePath: string, dirs: string[]): string {
+  const nodeDir = path.dirname(nodePath);
+  return (dirs.includes(nodeDir) ? dirs : [nodeDir, ...dirs]).join(':');
+}
+
+// The host names its image and container labels from the install id, and the
+// service does not inherit the setup shell's environment. Unset or empty adds
+// nothing; an invalid id throws. A valid id needs no quoting.
+function installIdEnv(projectRoot: string): [string, string][] {
+  return process.env.NANOCLAW_INSTALL_ID ? [['NANOCLAW_INSTALL_ID', getInstallSlug(projectRoot)]] : [];
+}
+
+export function renderLaunchdPlist(
+  projectRoot: string,
+  nodePath: string,
+  homeDir: string,
+  proxyEnv: [string, string][] = [],
+): string {
   // Per-checkout service label so multiple NanoClaw installs can coexist
   // without clobbering each other's plist.
   const label = getLaunchdLabel(projectRoot);
-  const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${label}.plist`);
-  fs.mkdirSync(path.dirname(plistPath), { recursive: true });
-
-  const proxyEntries = hostProxyEnvEntries(projectRoot)
+  const envPath = servicePath(nodePath, [
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    `${homeDir}/.local/bin`,
+  ]);
+  const extraEntries = [...installIdEnv(projectRoot), ...proxyEnv]
     .map(([key, value]) => `\n        <key>${key}</key>\n        <string>${xmlEscape(value)}</string>`)
     .join('');
 
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+  return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -251,9 +344,9 @@ function setupLaunchd(projectRoot: string, nodePath: string, homeDir: string): v
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:${homeDir}/.local/bin</string>
+        <string>${envPath}</string>
         <key>HOME</key>
-        <string>${homeDir}</string>${proxyEntries}
+        <string>${homeDir}</string>${extraEntries}
     </dict>
     <key>StandardOutPath</key>
     <string>${projectRoot}/logs/nanoclaw.log</string>
@@ -261,8 +354,16 @@ function setupLaunchd(projectRoot: string, nodePath: string, homeDir: string): v
     <string>${projectRoot}/logs/nanoclaw.error.log</string>
 </dict>
 </plist>`;
+}
 
-  fs.writeFileSync(plistPath, plist);
+function setupLaunchd(projectRoot: string, nodePath: string, homeDir: string): void {
+  const label = getLaunchdLabel(projectRoot);
+  const plistPath = path.join(homeDir, 'Library', 'LaunchAgents', `${label}.plist`);
+  fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+  const plist = renderLaunchdPlist(projectRoot, nodePath, homeDir, hostProxyEnvEntries(projectRoot));
+
+  // launchd has no env-file option, so the plist that holds the proxy values is owner-only.
+  writeOwnerOnly(plistPath, plist);
   log.info('Wrote launchd plist', { plistPath });
 
   // Unload first to force launchd to drop any cached plist and re-read from
@@ -338,15 +439,27 @@ async function setupLinux(projectRoot: string, nodePath: string, homeDir: string
  * Kill any orphaned nanoclaw node processes left from previous runs or debugging.
  * Prevents connection conflicts when two instances connect to the same channel simultaneously.
  */
-function killOrphanedProcesses(projectRoot: string): void {
+export function killOrphanedProcesses(projectRoot: string): void {
   try {
-    execSync(`pkill -f '${projectRoot}/dist/index\\.js' || true`, {
-      stdio: 'ignore',
-    });
-    log.info('Stopped any orphaned nanoclaw processes');
+    // No shell, and the folder matched literally: it may hold spaces, quotes or regex characters.
+    execFileSync('pkill', ['-f', hostProcessPattern(projectRoot)], { stdio: 'ignore' });
   } catch {
-    // pkill not available or no orphans
+    // Exit 1 means no orphans. A missing pkill stays best effort, as before.
   }
+  log.info('Stopped any orphaned nanoclaw processes');
+}
+
+/**
+ * `pkill -f` pattern for this install's host. Every launcher runs
+ * `<node> <projectRoot>/dist/index.js`, so the path has whitespace or a line
+ * end on each side; a longer path ending in it, or `index.js.map`, is not it.
+ */
+export function hostProcessPattern(projectRoot: string): string {
+  return `(^|[[:space:]])${escapeRegex(projectRoot)}/dist/index\\.js([[:space:]]|$)`;
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -376,15 +489,53 @@ function checkDockerGroupStale(): boolean {
   }
 }
 
+const DOCKER_SOCKET = '/var/run/docker.sock';
+// A fresh VM's first-boot apt run can hold the dpkg lock for a while.
+const APT_INSTALL_ACL = 'env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=60 acl';
+
+interface DockerAccess {
+  stale: boolean;
+  setfaclMissing?: boolean;
+  /** The ACL went on, so a service that crash-looped without Docker can start. */
+  repaired?: boolean;
+}
+
+/** Lets the user service reach Docker after a mid-session docker group add; reports what is still wrong. */
+function repairDockerGroupAccess(): DockerAccess {
+  if (!checkDockerGroupStale()) return { stale: false };
+  log.warn('Docker group not active in systemd session — user was likely added to docker group mid-session');
+
+  // Ubuntu's cloud images ship without acl.
+  if (!commandExists('setfacl') && commandExists('apt-get')) {
+    log.info('Installing acl for the socket workaround');
+    sudoNonInteractive(APT_INSTALL_ACL.split(' '), 180_000);
+  }
+  if (!commandExists('setfacl')) {
+    log.warn('setfacl not installed — cannot apply automatic workaround');
+    return { stale: true, setfaclMissing: true };
+  }
+
+  if (!sudoNonInteractive(['setfacl', '-m', `u:${os.userInfo().username}:rw`, DOCKER_SOCKET], 15_000)) {
+    return { stale: true };
+  }
+  log.info(`Applied temporary ACL to ${DOCKER_SOCKET} (resets on docker restart or reboot)`);
+  return { stale: false, repaired: true };
+}
+
 export function renderSystemdUnit(
   projectRoot: string,
   nodePath: string,
   homeDir: string,
   runningAsRoot: boolean,
+  proxyEnvFile?: string,
 ): string {
-  // systemd expands % specifiers and splits unquoted values on spaces.
-  const proxyLines = hostProxyEnvEntries(projectRoot)
-    .map(([key, value]) => `\nEnvironment="${key}=${value.replace(/%/g, '%%').replace(/["\\]/g, '\\$&')}"`)
+  // Unit files are world-readable; proxy values stay in the owner-only file.
+  // systemd expands % specifiers and globs this path.
+  const proxyLine = proxyEnvFile
+    ? `\nEnvironmentFile=${proxyEnvFile.replace(/%/g, '%%').replace(/[[\]*?\\]/g, '\\$&')}`
+    : '';
+  const idLine = installIdEnv(projectRoot)
+    .map(([key, value]) => `\nEnvironment=${key}=${value}`)
     .join('');
 
   return `[Unit]
@@ -399,7 +550,7 @@ Restart=always
 RestartSec=5
 KillMode=process
 Environment=HOME=${homeDir}
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:${homeDir}/.local/bin${proxyLines}
+Environment=PATH=${servicePath(nodePath, ['/usr/local/bin', '/usr/bin', '/bin', `${homeDir}/.local/bin`])}${idLine}${proxyLine}
 StandardOutput=append:${projectRoot}/logs/nanoclaw.log
 StandardError=append:${projectRoot}/logs/nanoclaw.error.log
 
@@ -435,50 +586,21 @@ async function setupSystemd(projectRoot: string, nodePath: string, homeDir: stri
     systemctlPrefix = 'systemctl --user';
   }
 
-  const unit = renderSystemdUnit(projectRoot, nodePath, homeDir, runningAsRoot);
+  const unit = renderSystemdUnit(projectRoot, nodePath, homeDir, runningAsRoot, writeServiceProxyEnv(projectRoot));
 
   fs.writeFileSync(unitPath, unit);
   log.info('Wrote systemd unit', { unitPath });
 
-  // Detect stale docker group before starting (user systemd only). The user
-  // systemd manager is a long-running process whose group list is frozen at
-  // login, so `usermod -aG docker` mid-session doesn't reach it. Rather than
-  // require the user to log out + back in, punch a POSIX ACL onto the socket
-  // that grants the current user rw directly. This is temporary — the socket
-  // is recreated by dockerd on restart (and by then the user has relogged, so
-  // normal group perms apply again).
-  let dockerGroupStale = !runningAsRoot && checkDockerGroupStale();
-  if (dockerGroupStale) {
-    log.warn('Docker group not active in systemd session — user was likely added to docker group mid-session');
-    if (commandExists('setfacl')) {
-      const user = execSync('whoami', { encoding: 'utf-8' }).trim();
-      try {
-        execSync(`sudo setfacl -m u:${user}:rw /var/run/docker.sock`, {
-          stdio: 'inherit',
-        });
-        log.info('Applied temporary ACL to /var/run/docker.sock (resets on docker restart or reboot)');
-        dockerGroupStale = false;
-      } catch (err) {
-        log.warn('Failed to apply setfacl workaround', { err });
-      }
-    } else {
-      log.warn('setfacl not installed — cannot apply automatic workaround');
-    }
-  }
+  // The user manager keeps its login groups, so a docker group added mid-session misses the service.
+  // A socket ACL bridges that until dockerd recreates the socket; after a reboot the manager has the group.
+  const dockerAccess: DockerAccess = runningAsRoot ? { stale: false } : repairDockerGroupAccess();
 
   // Kill orphaned nanoclaw processes to avoid channel connection conflicts
   killOrphanedProcesses(projectRoot);
 
   // Enable lingering so the user service survives SSH logout.
   // Without linger, systemd terminates all user processes when the last session closes.
-  if (!runningAsRoot) {
-    try {
-      execSync('loginctl enable-linger', { stdio: 'ignore' });
-      log.info('Enabled loginctl linger for current user');
-    } catch (err) {
-      log.warn('loginctl enable-linger failed — service may stop on SSH logout', { err });
-    }
-  }
+  const lingerEnabled = !runningAsRoot && ensureUserLinger(process.getuid!());
 
   // Enable and start
   try {
@@ -491,6 +613,21 @@ async function setupSystemd(projectRoot: string, nodePath: string, homeDir: stri
     execSync(`${systemctlPrefix} enable ${unitName}`, { stdio: 'ignore' });
   } catch (err) {
     log.error('systemctl enable failed', { err });
+  }
+
+  // A service that crash-looped without Docker would wait out circuit-breaker.ts's backoff.
+  // Stop it first so no crash restart writes the counter back, then clear it.
+  if (dockerAccess.repaired) {
+    try {
+      execSync(`${systemctlPrefix} stop ${unitName}`, { stdio: 'ignore' });
+    } catch (err) {
+      log.warn('systemctl stop failed', { err });
+    }
+    try {
+      fs.rmSync(path.join(projectRoot, 'data', 'circuit-breaker.json'), { force: true });
+    } catch (err) {
+      log.warn('Could not clear the crash backoff', { err });
+    }
   }
 
   // restart (not start) so a previously-running instance picks up edits to
@@ -520,9 +657,10 @@ async function setupSystemd(projectRoot: string, nodePath: string, homeDir: stri
     PROJECT_PATH: projectRoot,
     UNIT_PATH: unitPath,
     SERVICE_LOADED: serviceLoaded,
-    ...(dockerGroupStale ? { DOCKER_GROUP_STALE: true } : {}),
+    ...(dockerAccess.stale ? { DOCKER_GROUP_STALE: true } : {}),
+    ...(dockerAccess.setfaclMissing ? { SETFACL_MISSING: true } : {}),
     ...proxyStatusFields,
-    LINGER_ENABLED: !runningAsRoot,
+    LINGER_ENABLED: lingerEnabled,
     STATUS: 'success',
     LOG: 'logs/setup.log',
   });
@@ -565,13 +703,9 @@ export async function waitForNohupStartup(projectRoot: string, pid: number, time
   throw new Error('Timed out waiting for NanoClaw admin socket');
 }
 
-async function setupNohupFallback(projectRoot: string, nodePath: string): Promise<void> {
-  log.warn('No usable systemd service — starting with nohup');
-
-  const wrapperPath = path.join(projectRoot, 'start-nanoclaw.sh');
+export function renderNohupWrapper(projectRoot: string, nodePath: string, proxyEnvFile?: string): string {
   const pidFile = path.join(projectRoot, 'nanoclaw.pid');
   const entrypoint = path.join(projectRoot, 'dist', 'index.js');
-
   const lines = [
     '#!/bin/bash',
     '# start-nanoclaw.sh — Start NanoClaw without systemd',
@@ -620,7 +754,9 @@ socket.setTimeout(1000, () => {
 });
 `)} ${shellQuote(path.join(projectRoot, 'data', 'ncl.sock'))}`,
     '',
-    ...hostProxyEnvEntries(projectRoot).map(([name, value]) => `export ${name}=${shellQuote(value)}`),
+    ...(proxyEnvFile ? ['set -a', `. ${shellQuote(proxyEnvFile)}`, 'set +a'] : []),
+    // restart.sh and the updater run this from shells that may not set the id.
+    ...installIdEnv(projectRoot).map(([key, value]) => `export ${key}=${shellQuote(value)}`),
     'echo "Starting NanoClaw..."',
     // Node resets the inherited SIGHUP ignore; detach from the wizard terminal.
     `setsid nohup ${shellQuote(nodePath)} ${shellQuote(entrypoint)} \\`,
@@ -629,7 +765,16 @@ socket.setTimeout(1000, () => {
     `echo $! > ${shellQuote(pidFile)}`,
     'echo "NanoClaw launched (PID $!)"',
   ];
-  fs.writeFileSync(wrapperPath, lines.join('\n') + '\n', { mode: 0o755 });
+  return lines.join('\n') + '\n';
+}
+
+async function setupNohupFallback(projectRoot: string, nodePath: string): Promise<void> {
+  log.warn('No usable systemd service — starting with nohup');
+
+  const wrapperPath = path.join(projectRoot, 'start-nanoclaw.sh');
+  const pidFile = path.join(projectRoot, 'nanoclaw.pid');
+  const wrapper = renderNohupWrapper(projectRoot, nodePath, writeServiceProxyEnv(projectRoot));
+  fs.writeFileSync(wrapperPath, wrapper, { mode: 0o755 });
   log.info('Wrote nohup wrapper script', { wrapperPath });
 
   let failure: unknown;
